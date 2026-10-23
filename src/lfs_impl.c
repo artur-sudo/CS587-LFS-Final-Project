@@ -125,19 +125,123 @@ int LFS_Init(LFS_Handle_t *handle, char *filename){
     return -1; // Return 0 for success when implemented
 }
 
-int LFS_Lookup(LFS_Handle_t *handle, int pinum, char *name)
-{
+int LFS_Lookup(LFS_Handle_t *handle, int pinum, char *name){
+
+    char nameToFind[28];
+    int inodeOffset = handle->imap[pinum];
+
+    if(inodeOffset == -1){
+        return -1;
+    }
+
+    LFS_Inode_t inode;
+    ssize_t t = pread(handle->fd, &inode, sizeof(inode), inodeOffset);
+
+    if(t != sizeof(inode)){
+        //TODO: handle this
+        return -1;
+    }
+
+    for(int i = 0; i < 14; i++){
+        if(inode.blockaddr[i] == -1 || inode.type == LFS_REGULAR_FILE){
+            continue;
+        }
+        LFS_DirBlock_t directory;
+        ssize_t n = pread(handle->fd, &directory, sizeof(directory), inode.blockaddr[i]);
+
+        if(n != sizeof(directory)){
+            //TODO: handle this
+            return -1;
+        }
+
+        for(int j = 0; j < 128; j++){
+            int comparison = strcmp(directory.entries[j].name, name);
+            if(comparison == 0){
+                return directory.entries[j].inum;
+            }
+        }
+    }
     return -1; // Return 0 for success when implemented
 }
 
-int LFS_Stat(LFS_Handle_t *handle, int inum, int *type, int *size)
-{
-    return -1; // Return 0 for success when implemented
+int LFS_Stat(LFS_Handle_t *handle, int inum, int *type, int *size){
+    //TODO: make sure inode is within indexing range
+    if(inum < 0 || inum > 4095){
+        return -1;
+    }
+
+    LFS_Inode_t inode;
+    int inodeOffset = handle->imap[inum];
+    //TODO: may need to check the other piece of the range
+    if(inodeOffset == -1){
+        //TODO: handle this
+        return -1;
+    }
+
+    ssize_t t = pread(handle->fd, &inode, sizeof(inode), inodeOffset);
+    if(t != sizeof(inode)){
+        //TODO: handle this
+        return -1;
+    }
+
+    *type = inode.type;
+    *size = inode.len;
+
+    return 0;
+
+//    return -1; // Return 0 for success when implemented
 }
 
-int LFS_Write(LFS_Handle_t *handle, int inum, char *buffer, int block)
-{
-    return -1; // Return 0 for success when implemented
+int LFS_Write(LFS_Handle_t *handle, int inum, char *buffer, int block){
+    //TODO: implement invalid inum, invalid block, not regular file
+
+    //TODO: must find out if
+
+    LFS_Inode_t inode;
+    int inodeOffset = handle->imap[inum];
+
+    ssize_t t;
+    t = pread(handle->fd, &inode, sizeof(inode), inodeOffset);
+    if(t != sizeof(inode)){
+        //TODO: handle this
+        return -1;
+    }
+
+    LFS_Inode_t newInode = inode;
+    int totalOffset = handle->checkpoint.loglen;
+
+    newInode.blockaddr[block] = totalOffset;
+
+    int newInodeOffset = totalOffset + 4096;
+
+    t = pwrite(handle->fd, &buffer, sizeof(buffer), totalOffset);
+    if(t != sizeof(buffer)){
+        //TODO: handle this
+        return -1;
+    }
+
+    LFS_InodeMapEntry_t entry;
+    t = pread(handle->fd, &entry, sizeof(entry), inodeOffset + 64);
+    if(t != sizeof(entry)){
+        //TODO: handle this
+        return -1;
+    }
+    int indexInImapFragment = inum % 256;
+    entry[indexInImapFragment] = newInodeOffset;
+
+
+    //TODO: may need to check all these writes
+    pwrite(handle->fd, &newInode, sizeof(newInode), newInodeOffset);
+    handle->imap[inum] = newInodeOffset;
+
+    int newImapFragmentOffset = newInodeOffset + 64;
+    pwrite(handle->fd, &entry, sizeof(entry), newImapFragmentOffset);
+
+    int indexInCheckpoint = inum / 256;
+    handle->checkpoint.imapents[indexInCheckpoint] = newImapFragmentOffset;
+
+    return 0;
+//    return -1; // Return 0 for success when implemented
 }
 
 int LFS_Read(LFS_Handle_t *handle, int inum, char *buffer, int block)
