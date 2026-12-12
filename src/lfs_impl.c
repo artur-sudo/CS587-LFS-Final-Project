@@ -6,19 +6,63 @@
 #include <unistd.h>
 #include <string.h>
 #include <errno.h>
+#include <float.h>
 
-
+// Could change this anytime since < 1028 is the checkpoint
 #define LFS_SEGMENT_BASE (1028)
+#define START_CLEANING (0.90)
+#define STOP_CLEANING (0.80)
+
+// Policy used by segment_alloc's internal auto-clean safety net. Defaults to
+// 'g' so existing behavior (and all pytest cases) is unchanged; experimental
+// harnesses may call LFS_SetAutoCleanPolicy to match whichever policy they
+// are currently measuring, so the auto-trigger (if it ever fires) does not
+// silently inject the other policy's behavior into a run.
+static char g_auto_clean_policy = 'g';
+
+void LFS_SetAutoCleanPolicy(char policy){
+    g_auto_clean_policy = policy;
+}
 
 static int segment_index_of(int offset){
     return (offset - LFS_SEGMENT_BASE) / LFS_SEGMENT_SIZE;
 }
 
-static void segment_bounds(int seg, int *start, int *end){
-    *start = LFS_SEGMENT_BASE + seg * LFS_SEGMENT_SIZE;
+static void segment_bounds(int segmentNumber, int *start, int *end){
+    *start = LFS_SEGMENT_BASE + segmentNumber * LFS_SEGMENT_SIZE;
     *end = *start + LFS_SEGMENT_SIZE;
 }
 
+int getAvailableSegments(LFS_Handle_t *handle){
+    int unusedSegments = LFS_MAX_SEGMENTS - handle->high_segment;
+    int freeSegments = 0;
+    for(int i = 0; i < handle->high_segment; i++){
+        if(handle->segment_free[i]){
+            freeSegments++;
+        }
+    }
+    return freeSegments + unusedSegments;
+}
+
+static int find_free_segment(LFS_Handle_t *handle){
+    for(int i = 0; i < handle->high_segment; i++){
+        if(handle->segment_free[i]){
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void update_segment_recent_modification(LFS_Handle_t *handle, int offset){
+    int segment = segment_index_of(offset);
+    if(segment < 0 || segment >= LFS_MAX_SEGMENTS){
+        return;
+    }
+    //TODO: depends on how we often we want to update clock
+    // This here is per write.
+    handle->write_clock++;
+    handle->segment_recent_mod[segment] = handle->write_clock;
+}
 
 static int segment_alloc(LFS_Handle_t *handle, int size){
     int seg, segStart, segEnd;
@@ -26,24 +70,37 @@ static int segment_alloc(LFS_Handle_t *handle, int size){
     seg = segment_index_of(handle->alloc_offset);
     segment_bounds(seg, &segStart, &segEnd);
 
-    if(handle->alloc_offset + size > segEnd){
+    if(!handle->is_cleaning){
+        int available = getAvailableSegments(handle);
+        long double percentage = 1.0L - ((long double)available / LFS_MAX_SEGMENTS);
 
-        int newSeg = -1;
-        for(int i = 0; i < handle->high_segment; i++){
-            if(handle->segment_free[i]){
-                newSeg = i;
-                break;
+        if(percentage >= START_CLEANING){
+            while(percentage > STOP_CLEANING){
+                if(LFS_Clean(handle, g_auto_clean_policy) == -1){
+                    return -1;
+                }
+                available = getAvailableSegments(handle);
+                percentage = 1.0L - ((long double)available / LFS_MAX_SEGMENTS);
             }
         }
+    }
+
+    if(handle->alloc_offset + size > segEnd){
+        int newSeg = find_free_segment(handle);
         if(newSeg == -1){
-            if(handle->high_segment >= LFS_MAX_SEGMENTS){
+            if (handle->high_segment >= LFS_MAX_SEGMENTS) {
                 return -1;
             }
             newSeg = handle->high_segment++;
         }
+
+
+
         handle->segment_free[newSeg] = 0;
-        handle->segment_birth[newSeg] = ++handle->write_clock;
+        // TODO: this clock update is per segment allocated
+//        handle->segment_birth[newSeg] = ++handle->write_clock;
         segment_bounds(newSeg, &segStart, &segEnd);
+        //TODO may need to check this for correctness
         handle->alloc_offset = segStart;
     }
 
@@ -66,6 +123,7 @@ static int lfs_append_imap_fragment(LFS_Handle_t *handle, int fragmentIndex, LFS
     if(t != sizeof(LFS_InodeMapEntry_t)){
         return -1;
     }
+    update_segment_recent_modification(handle, offset);
     handle->checkpoint.imapents[fragmentIndex] = offset;
     return 0;
 }
@@ -80,6 +138,7 @@ static int lfs_append_inode(LFS_Handle_t *handle, int inum, LFS_Inode_t *inode){
     if(t != sizeof(LFS_Inode_t)){
         return -1;
     }
+    update_segment_recent_modification(handle, offset);
     handle->imap[inum] = offset;
 
     int fragmentIndex = inum / 16;
@@ -193,6 +252,9 @@ int LFS_Init(LFS_Handle_t *handle, char *filename){
         memset(handle->segment_free, 0, sizeof(handle->segment_free));
         memset(handle->segment_birth, 0, sizeof(handle->segment_birth));
         handle->segment_birth[0] = 1;
+        memset(handle->segment_recent_mod, 0,
+               sizeof(handle->segment_recent_mod));
+        handle->segment_recent_mod[0] = handle->write_clock;
 
         return 0;
 
@@ -255,10 +317,17 @@ int LFS_Init(LFS_Handle_t *handle, char *filename){
             handle->high_segment = 1;
         }
         memset(handle->segment_free, 0, sizeof(handle->segment_free));
+        // TODO: Review
+        //  assumption is that this is actual age (assigning age)
         for(int i = 0; i < handle->high_segment; i++){
             handle->segment_birth[i] = i + 1;
         }
         handle->write_clock = handle->high_segment;
+        // TODO: may cause issues since we have no definitive
+        //  time for the segments in the log.
+        //  May need ot prefill recent access times with x value
+        memset(handle->segment_recent_mod, 0,
+               sizeof(handle->segment_recent_mod));
 
         return 0;
     }
@@ -378,6 +447,9 @@ int LFS_Write(LFS_Handle_t *handle, int inum, char *buffer, int block){
     if(t != LFS_BLOCK_SIZE){
         return -1;
     }
+    update_segment_recent_modification(handle, totalOffset);
+
+    int segment = segment_index_of(totalOffset);
 
     // Append updated inode (and its imap fragment) to the log
     if(lfs_append_inode(handle, inum, &newInode) == -1){
@@ -571,6 +643,7 @@ int LFS_Creat(LFS_Handle_t *handle, int pinum, int type, char *name){
         if(t != sizeof(newDirectory)){
             return -1;
         }
+        update_segment_recent_modification(handle, newDirectoryOffset);
         newInode.blockaddr[0] = newDirectoryOffset;
     }
 
@@ -588,6 +661,7 @@ int LFS_Creat(LFS_Handle_t *handle, int pinum, int type, char *name){
     if(t != sizeof(directoryBlock)){
         return -1;
     }
+    update_segment_recent_modification(handle, newParentDataOffset);
 
     pInode.blockaddr[blockIndex] = newParentDataOffset;
     unsigned int newLen = (unsigned int)(blockIndex + 1) * LFS_BLOCK_SIZE;
@@ -711,6 +785,8 @@ int LFS_Unlink(LFS_Handle_t *handle, int pinum, char *name){
     if(t != sizeof(directory)){
         return -1;
     }
+    update_segment_recent_modification(handle, newParentDataOffset);
+
     pInode.blockaddr[blockIndex] = newParentDataOffset;
 
     // Append modified parent inode (and its imap fragment) to the log
@@ -739,6 +815,9 @@ int LFS_Close(LFS_Handle_t *handle){
     if(t != sizeof(handle->checkpoint)){
         return -1;
     }
+    //TODO: maybe
+//    update_segment_recent_modification(handle, 0);
+
     // Synchronize filesystems and close image file
     fsync(handle->fd);
     close(handle->fd);
@@ -749,7 +828,8 @@ int LFS_Close(LFS_Handle_t *handle){
 // Segment cleaning
 //////////////////////////////////////////////////////
 
-
+// Walking teh entire segment to find live bytes.
+// Live byte percentage = live / segment size
 static int segment_live_bytes(LFS_Handle_t *handle, int seg, int *live_bytes){
     if(seg < 0 || seg >= handle->high_segment){
         return -1;
@@ -773,9 +853,11 @@ static int segment_live_bytes(LFS_Handle_t *handle, int seg, int *live_bytes){
         if(t != sizeof(inode)){
             return -1;
         }
-        for(int b = 0; b < 14; b++){
-            int ba = inode.blockaddr[b];
-            if(ba != -1 && ba >= segStart && ba < segEnd){
+        for(int block = 0; block < 14; block++){
+            int blockAddress = inode.blockaddr[block];
+            if(blockAddress != -1&& blockAddress < segEnd && blockAddress >= segStart ){
+                //TODO value could be tweaked to get
+                // precise data space rather than entire block
                 live += LFS_BLOCK_SIZE;
             }
         }
@@ -789,7 +871,7 @@ static int segment_live_bytes(LFS_Handle_t *handle, int seg, int *live_bytes){
     }
 
     *live_bytes = live;
-    return 0;
+    return 1;
 }
 
 
@@ -811,7 +893,6 @@ static int segment_reclaim(LFS_Handle_t *handle, int victim_seg){
         if(inodeOffset == -1){
             continue;
         }
-
         LFS_Inode_t inode;
         ssize_t t = pread(handle->fd, &inode, sizeof(inode), inodeOffset);
         if(t != sizeof(inode)){
@@ -819,16 +900,17 @@ static int segment_reclaim(LFS_Handle_t *handle, int victim_seg){
         }
 
         int dirty = (inodeOffset >= segStart && inodeOffset < segEnd);
-        for(int b = 0; b < 14; b++){
-            int ba = inode.blockaddr[b];
-            if(ba == -1 || ba < segStart || ba >= segEnd){
+        for(int block = 0; block < 14; block++){
+            int blockAddress = inode.blockaddr[block];
+            if(blockAddress == -1 || blockAddress < segStart || blockAddress >= segEnd){
                 continue;
             }
             char buf[LFS_BLOCK_SIZE];
-            t = pread(handle->fd, buf, LFS_BLOCK_SIZE, ba);
+            t = pread(handle->fd, buf, LFS_BLOCK_SIZE, blockAddress);
             if(t != LFS_BLOCK_SIZE){
                 return -1;
             }
+            //TODO: maybe, probably extra checks
             int newOffset = segment_alloc(handle, LFS_BLOCK_SIZE);
             if(newOffset == -1){
                 return -1;
@@ -837,7 +919,7 @@ static int segment_reclaim(LFS_Handle_t *handle, int victim_seg){
             if(t != LFS_BLOCK_SIZE){
                 return -1;
             }
-            inode.blockaddr[b] = newOffset;
+            inode.blockaddr[block] = newOffset;
             dirty = 1;
         }
 
@@ -871,11 +953,110 @@ static int segment_reclaim(LFS_Handle_t *handle, int victim_seg){
     fsync(handle->fd);
 
     handle->segment_free[victim_seg] = 1;
+    // TODO: return value could be either 1 or 0, doesn't matter
     return 0;
 }
 
-int LFS_Clean(LFS_Handle_t *handle, int segment){
-    return segment_reclaim(handle, segment);
+int LFS_GreedyPolicy(LFS_Handle_t *handle){
+
+    //TODO: check for liveBytes == 0
+
+    int index = -1;
+    int liveBytes;
+    long double utilization;
+    long double utilizationToCompare = LDBL_MAX;
+    for(int i = 0; i < handle->high_segment; i++){
+
+        if(i == segment_index_of(handle->alloc_offset) ||
+           handle->segment_free[i]){
+            continue;
+        }
+
+        // TODO: may need to change function structure rather than having
+        //  both percentage and separate return being considered
+        if(segment_live_bytes(handle, i, &liveBytes) == -1){
+            return -1;
+        }
+
+//        if(liveBytes == 0){
+//            continue;
+//            // return i;
+//        }
+
+        utilization = ((long double)liveBytes) / LFS_SEGMENT_SIZE;
+
+        if(utilizationToCompare > utilization){
+            index = i;
+            utilizationToCompare = utilization;
+        }
+    }
+    return index;
+}
+
+int LFS_CostBenefitPolicy(LFS_Handle_t *handle){
+
+    //TODO: check for liveBytes == 0
+
+    int index = -1;
+    int liveBytes;
+    long double utilization;
+    long double age;
+    long double costBenefit;
+    long double costBenefitToCompare = -1;
+    for(int i = 0; i < handle->high_segment; i++){
+
+        if(i == segment_index_of(handle->alloc_offset) ||
+           handle->segment_free[i]){
+            continue;
+        }
+
+        // TODO: may need to change function structure rather than having
+        //  both percentage and separate return being considered
+        if(segment_live_bytes(handle, i, &liveBytes) == -1){
+            return -1;
+        }
+
+//        if(liveBytes == 0){
+//            continue;
+//            // return i;
+//        }
+
+
+        utilization = ((long double)liveBytes) / LFS_SEGMENT_SIZE;
+        age = handle->write_clock - handle->segment_recent_mod[i];
+        costBenefit = ((1 - utilization) * age) / (1 + utilization);
+        if(costBenefitToCompare < costBenefit){
+            index = i;
+            costBenefitToCompare = costBenefit;
+        }
+    }
+    return index;
+}
+
+int LFS_Clean(LFS_Handle_t *handle, char policy){
+    int victim;
+    //TODO: may not need to return -1 on this, rather do some
+    // other error handling method
+    if(handle->is_cleaning){
+        return -1;
+    }
+    handle->is_cleaning = 1;
+
+    if(policy == 'g'){
+        victim = LFS_GreedyPolicy(handle);
+    }else if(policy == 'c'){
+        victim = LFS_CostBenefitPolicy(handle);
+    }else{
+        handle->is_cleaning = 0;
+        return -1;
+    }
+    if(victim == -1){
+        handle->is_cleaning = 0;
+        return -1;
+    }
+    int result = segment_reclaim(handle, victim);
+    handle->is_cleaning = 0;
+    return result;
 }
 
 int LFS_SegmentInfo(LFS_Handle_t *handle, int segment, int *live_bytes, int *birth){
@@ -890,5 +1071,17 @@ int LFS_SegmentInfo(LFS_Handle_t *handle, int segment, int *live_bytes, int *bir
 }
 
 
+// TODO: notes
+//  clean() should determine which segment should be cleaned
+//  invoke appropriate algorithm
+//  pass selected segment to segment_reclaim
+//  return result
 
+// TODO: Fix the lfs-c.py wrapper class, specifically the
+//  cleaning function
 
+// TODO: Fix the cost-benefit algorithm.
+//  Calculate age correctly by getting the most recent time in
+//  which the segment itself was modified.
+//  Take any modification into consideration:
+//  (appending info, removing info
