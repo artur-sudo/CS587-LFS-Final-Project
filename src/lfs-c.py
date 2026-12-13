@@ -27,9 +27,11 @@ class LFS_Log:
     # Open the log file and define any internal state
     def __init__(self, filename):
         self.lfslib = cdll.LoadLibrary(LFS_LIBRARY)
-        # We allocate lots of memory for the handle as a bytearray and pass its 
-        # address to LFS init, assuming it is large enough.
-        self.handle = create_string_buffer(4096*8)
+        # We allocate lots of memory for the handle as a bytearray and pass its
+        # address to LFS init, assuming it is large enough. Must stay >=
+        # sizeof(LFS_Handle_t) (currently ~35KB with the per-segment cleaning
+        # state) or LFS_Init overflows the buffer and corrupts the heap.
+        self.handle = create_string_buffer(4096*16)
         self.lfslib.LFS_Init.argtypes=c_char_p,c_char_p
         ret = self.lfslib.LFS_Init(self.handle, filename.encode('utf-8'))
         if ret != 0:
@@ -88,3 +90,27 @@ class LFS_Log:
         # Translate the error into a generic exception
         if ret != 0:
             raise LFSError("LFS_Unlink returned " + str(ret))
+
+    # Reclaim exactly the given segment, relocating any still-live inodes,
+    # data blocks, and inode map fragments it holds so the segment can be
+    # reused. Does not choose which segment to clean itself.
+
+    # def clean(self, segment):
+    #     ret = self.lfslib.LFS_Clean(self.handle, segment)
+    #     if ret != 0:
+    #         raise LFSError("LFS_Clean returned " + str(ret))
+    def clean(self, policy):
+        ret = self.lfslib.LFS_Clean(self.handle, policy.encode('utf-8'))
+        if ret != 0:
+            raise LFSError("LFS_Clean returned " + str(ret))
+
+    # Debug/introspection only: returns a tuple (live_bytes, birth) for the
+    # given segment, where birth is the logical write-clock value stamped on
+    # it when it was last (re)started.
+    def segment_info(self, segment):
+        live_bytes = c_int(0)
+        birth = c_int(0)
+        ret = self.lfslib.LFS_SegmentInfo(self.handle, segment, byref(live_bytes), byref(birth))
+        if ret < 0:
+            raise LFSError("LFS_SegmentInfo returned " + str(ret))
+        return (live_bytes.value, birth.value)
