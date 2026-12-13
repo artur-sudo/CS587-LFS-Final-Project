@@ -28,12 +28,24 @@ caught rather than silently reported as valid.
 
 ## Building
 
+> [!IMPORTANT]
+> Read this before building the benchmark.
+
+If you encounter a CMake cached error caused by an existing build directory, remove the generated build directory and rerun script:
+```sh
+rm -rf workloads/bench/build
+workloads/bench/build.sh
+```
+
+otherwise:
+
 ```sh
 workloads/bench/build.sh
 # or manually:
 cmake -S workloads/bench -B workloads/bench/build
 cmake --build workloads/bench/build
 ```
+
 
 This builds `workloads/bench/build/bench_runner`, which links its own
 object file of `src/lfs_impl.c` with `-Wl,--wrap=pwrite,--wrap=pread` so
