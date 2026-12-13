@@ -50,4 +50,9 @@ int LFS_Clean(LFS_Handle_t *handle, char policy);
 int LFS_SegmentInfo(LFS_Handle_t *handle, int segment, int *live_bytes, int *birth);
 void LFS_SetAutoCleanPolicy(char policy);
 
+// Ground-truth cleaning-relocation counters for benchmarking. Purely
+// additive instrumentation -- does not affect cleaning behavior.
+void LFS_GetRelocationStats(long long *blocks_relocated, long long *bytes_relocated);
+void LFS_ResetRelocationStats(void);
+
 #endif // __LFS_H__

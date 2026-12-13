@@ -75,3 +75,13 @@ class LFS_Log:
     # Remove a file or directory with a given name in a directory
     def unlink(self, pinum, name):
         raise NotImplementedError()
+
+    # Reclaim exactly the given segment, relocating any still-live data it
+    # holds so the segment can be reused
+    def clean(self, segment):
+        raise NotImplementedError()
+
+    # Debug/introspection only: returns a tuple (live_bytes, birth) for the
+    # given segment
+    def segment_info(self, segment):
+        raise NotImplementedError()
